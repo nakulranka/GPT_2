@@ -1,0 +1,17 @@
+# Checkpoints and temporary data caches
+checkpoints/
+data_cache/
+**/__pycache__/
+*.pyc
+.system_generated/
+*.log
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Ensure trained weights and local transformers source are tracked
+!final_model/
+!final_model/*.safetensors
+!final_model/*.json
+!transformers_repo/
