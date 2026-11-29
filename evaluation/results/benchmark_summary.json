@@ -1,0 +1,259 @@
+{
+  "system_specs": {
+    "os": "Windows-11-10.0.26300-SP0",
+    "cpu": "Intel(R) Core(TM) i9-14900K",
+    "ram_gb": 64.0,
+    "python_version": "3.14.5",
+    "pytorch_version": "2.14.1+cu126",
+    "cuda_version": "12.6",
+    "cudnn_version": "91002",
+    "gpu_name": "NVIDIA GeForce RTX 4070",
+    "gpu_vram_gb": 11.99,
+    "gpu_sm_count": 46,
+    "precision": "bfloat16"
+  },
+  "native_support": {
+    "original_sdpa": {
+      "transformers_path": "C:\\Users\\Nakul\\AppData\\Roaming\\Python\\Python314\\site-packages\\transformers\\__init__.py",
+      "native_2048_supported": false,
+      "native_2048_error": "Native n_positions=1024 raises CUDA device-side IndexError on wpe for L=2048"
+    },
+    "original_eager": {
+      "transformers_path": "C:\\Users\\Nakul\\AppData\\Roaming\\Python\\Python314\\site-packages\\transformers\\__init__.py",
+      "native_2048_supported": false,
+      "native_2048_error": "Native n_positions=1024 raises CUDA device-side IndexError on wpe for L=2048"
+    },
+    "swa_128": {
+      "transformers_path": "C:\\Users\\Nakul\\Desktop\\LLM\\transformers_repo\\src\\transformers\\__init__.py",
+      "native_2048_supported": false,
+      "native_2048_error": "Native n_positions=1024 raises CUDA device-side IndexError on wpe for L=2048"
+    },
+    "swa_256": {
+      "transformers_path": "C:\\Users\\Nakul\\Desktop\\LLM\\transformers_repo\\src\\transformers\\__init__.py",
+      "native_2048_supported": false,
+      "native_2048_error": "Native n_positions=1024 raises CUDA device-side IndexError on wpe for L=2048"
+    }
+  },
+  "stat_tests": [
+    {
+      "experiment": "seq_len_scaling",
+      "seq_len": 128,
+      "batch_size": 1,
+      "baseline": "original_sdpa",
+      "lat_p_value": 0.6090309677275837,
+      "tps_p_value": 0.6040422858446334,
+      "lat_improvement_pct": -3.038620485774977,
+      "tps_improvement_pct": -3.0345475911964894
+    },
+    {
+      "experiment": "seq_len_scaling",
+      "seq_len": 128,
+      "batch_size": 1,
+      "baseline": "original_eager",
+      "lat_p_value": 0.09905064080695773,
+      "tps_p_value": 0.09974444930235316,
+      "lat_improvement_pct": 8.472468947361865,
+      "tps_improvement_pct": 9.576610275043114
+    },
+    {
+      "experiment": "seq_len_scaling",
+      "seq_len": 256,
+      "batch_size": 1,
+      "baseline": "original_sdpa",
+      "lat_p_value": 0.955733052736731,
+      "tps_p_value": 0.9641635283867694,
+      "lat_improvement_pct": 0.3953375048554592,
+      "tps_improvement_pct": -0.318782271659723
+    },
+    {
+      "experiment": "seq_len_scaling",
+      "seq_len": 256,
+      "batch_size": 1,
+      "baseline": "original_eager",
+      "lat_p_value": 0.010524479957413534,
+      "tps_p_value": 0.019693365878822925,
+      "lat_improvement_pct": 13.473946736288061,
+      "tps_improvement_pct": 16.095826746175486
+    },
+    {
+      "experiment": "seq_len_scaling",
+      "seq_len": 512,
+      "batch_size": 1,
+      "baseline": "original_sdpa",
+      "lat_p_value": 0.802754512425337,
+      "tps_p_value": 0.8777914982062269,
+      "lat_improvement_pct": 1.598737137233123,
+      "tps_improvement_pct": 0.9797917267192248
+    },
+    {
+      "experiment": "seq_len_scaling",
+      "seq_len": 512,
+      "batch_size": 1,
+      "baseline": "original_eager",
+      "lat_p_value": 0.4686243282637697,
+      "tps_p_value": 0.4744555994085132,
+      "lat_improvement_pct": 3.943948725769387,
+      "tps_improvement_pct": 3.900794960970072
+    },
+    {
+      "experiment": "seq_len_scaling",
+      "seq_len": 1024,
+      "batch_size": 1,
+      "baseline": "original_sdpa",
+      "lat_p_value": 0.14023160968514564,
+      "tps_p_value": 0.1371561016901812,
+      "lat_improvement_pct": -6.050998029310054,
+      "tps_improvement_pct": -5.614231840247162
+    },
+    {
+      "experiment": "seq_len_scaling",
+      "seq_len": 1024,
+      "batch_size": 1,
+      "baseline": "original_eager",
+      "lat_p_value": 0.000784264700920568,
+      "tps_p_value": 0.0013931979889109472,
+      "lat_improvement_pct": 16.627135027607114,
+      "tps_improvement_pct": 20.064962292836192
+    },
+    {
+      "experiment": "seq_len_scaling",
+      "seq_len": 2048,
+      "batch_size": 1,
+      "baseline": "original_sdpa",
+      "lat_p_value": 0.35137502263379033,
+      "tps_p_value": 0.34361228545680045,
+      "lat_improvement_pct": -7.62304555890934,
+      "tps_improvement_pct": -6.658365767622033
+    },
+    {
+      "experiment": "seq_len_scaling",
+      "seq_len": 2048,
+      "batch_size": 1,
+      "baseline": "original_eager",
+      "lat_p_value": 0.11874711437002748,
+      "tps_p_value": 0.10000527661332761,
+      "lat_improvement_pct": 11.840111412742417,
+      "tps_improvement_pct": 13.987696248593448
+    },
+    {
+      "experiment": "batch_scaling",
+      "seq_len": 256,
+      "batch_size": 1,
+      "baseline": "original_sdpa",
+      "lat_p_value": 0.1049096224251292,
+      "tps_p_value": 0.10153827718545128,
+      "lat_improvement_pct": -8.07395121703926,
+      "tps_improvement_pct": -7.689102263246851
+    },
+    {
+      "experiment": "batch_scaling",
+      "seq_len": 256,
+      "batch_size": 1,
+      "baseline": "original_eager",
+      "lat_p_value": 0.11281369345417037,
+      "tps_p_value": 0.11364140885586949,
+      "lat_improvement_pct": 9.262019871740971,
+      "tps_improvement_pct": 9.58144484311533
+    },
+    {
+      "experiment": "batch_scaling",
+      "seq_len": 256,
+      "batch_size": 2,
+      "baseline": "original_sdpa",
+      "lat_p_value": 0.41563085181052284,
+      "tps_p_value": 0.28771991838957794,
+      "lat_improvement_pct": -7.93024391809465,
+      "tps_improvement_pct": -9.1906873212077
+    },
+    {
+      "experiment": "batch_scaling",
+      "seq_len": 256,
+      "batch_size": 2,
+      "baseline": "original_eager",
+      "lat_p_value": 0.3168909530394713,
+      "tps_p_value": 0.33060804164973384,
+      "lat_improvement_pct": 4.9316405051815035,
+      "tps_improvement_pct": 5.074073112526971
+    },
+    {
+      "experiment": "batch_scaling",
+      "seq_len": 256,
+      "batch_size": 4,
+      "baseline": "original_sdpa",
+      "lat_p_value": 0.0008647749941676163,
+      "tps_p_value": 0.00029813730619803554,
+      "lat_improvement_pct": -20.185821338852783,
+      "tps_improvement_pct": -16.66516471167141
+    },
+    {
+      "experiment": "batch_scaling",
+      "seq_len": 256,
+      "batch_size": 4,
+      "baseline": "original_eager",
+      "lat_p_value": 0.24466577889231586,
+      "tps_p_value": 0.2602837322278778,
+      "lat_improvement_pct": 4.411474989661498,
+      "tps_improvement_pct": 4.571139813655421
+    },
+    {
+      "experiment": "batch_scaling",
+      "seq_len": 256,
+      "batch_size": 8,
+      "baseline": "original_sdpa",
+      "lat_p_value": 0.01861682726569897,
+      "tps_p_value": 0.02632029803537942,
+      "lat_improvement_pct": -20.89404569389223,
+      "tps_improvement_pct": -18.236130835224586
+    },
+    {
+      "experiment": "batch_scaling",
+      "seq_len": 256,
+      "batch_size": 8,
+      "baseline": "original_eager",
+      "lat_p_value": 0.7724145840981075,
+      "tps_p_value": 0.7324778756728125,
+      "lat_improvement_pct": -0.5100890785568052,
+      "tps_improvement_pct": -0.6097564932807927
+    },
+    {
+      "experiment": "batch_scaling",
+      "seq_len": 256,
+      "batch_size": 16,
+      "baseline": "original_sdpa",
+      "lat_p_value": 0.465897365476355,
+      "tps_p_value": 0.3164832096109856,
+      "lat_improvement_pct": -7.582888686937059,
+      "tps_improvement_pct": -8.660139510323528
+    },
+    {
+      "experiment": "batch_scaling",
+      "seq_len": 256,
+      "batch_size": 16,
+      "baseline": "original_eager",
+      "lat_p_value": 0.5156547464120134,
+      "tps_p_value": 0.49559774200910683,
+      "lat_improvement_pct": 3.6987409575519243,
+      "tps_improvement_pct": 4.008014519733448
+    },
+    {
+      "experiment": "batch_scaling",
+      "seq_len": 256,
+      "batch_size": 32,
+      "baseline": "original_sdpa",
+      "lat_p_value": 0.046335463840906484,
+      "tps_p_value": 0.046448829232364326,
+      "lat_improvement_pct": -13.885645139133517,
+      "tps_improvement_pct": -12.660538890013434
+    },
+    {
+      "experiment": "batch_scaling",
+      "seq_len": 256,
+      "batch_size": 32,
+      "baseline": "original_eager",
+      "lat_p_value": 0.03971564169548086,
+      "tps_p_value": 0.04419742889463483,
+      "lat_improvement_pct": 10.460949384038116,
+      "tps_improvement_pct": 11.491419480459717
+    }
+  ]
+}

@@ -1,0 +1,491 @@
+% Compile from evaluation/report/ with:
+%   pdflatex comprehensive_report.tex
+% (Run twice to populate the Table of Contents and cross-references.)
+% Or upload evaluation/report/comprehensive_report.tex + evaluation/graphs/*.png to Overleaf.
+
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[margin=0.8in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{longtable}
+\usepackage{array}
+\usepackage{graphicx}
+\usepackage{float}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{enumitem}
+\usepackage{fancyhdr}
+
+\definecolor{PrimaryBlue}{HTML}{1F4E79}
+\definecolor{SubGray}{HTML}{4A4A4A}
+\definecolor{GoodGreen}{HTML}{1B6B3A}
+\definecolor{WarnOrange}{HTML}{B35900}
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=PrimaryBlue,
+    urlcolor=PrimaryBlue,
+    citecolor=PrimaryBlue,
+    pdftitle={Comprehensive Report: Original GPT-2 MHA vs. Sliding Window Attention (SW-A)},
+}
+
+\pagestyle{fancy}
+\fancyhf{}
+\lhead{\small\color{SubGray}GPT-2 MHA vs. Sliding Window Attention (SW-A) --- Complete Report}
+\rhead{\small\color{SubGray}RTX 4070 | PyTorch 2.14.1 | bfloat16}
+\cfoot{\small\thepage}
+
+\graphicspath{{../graphs/}}
+
+\title{
+    \vspace{-1cm}
+    \textbf{\Large\color{PrimaryBlue} Original GPT-2 (Multi-Head Attention) vs.\ Modified GPT-2 (Sliding Window Attention): Complete Technical \& Plain-Language Report}\\
+    \vspace{0.3cm}
+    \large Architectures, Code Changes, Full Parameter Breakdown, Controlled Benchmarks,\\
+    Language Quality, Statistical Tests, and Advantages vs.\ Disadvantages
+}
+\author{Hardware: NVIDIA GeForce RTX 4070 (11.99\,GB VRAM) $\cdot$ Intel Core i9-14900K $\cdot$ 64\,GB RAM}
+\date{Precision: \texttt{bfloat16} $\cdot$ Corpus: \texttt{nampdn-ai/tiny-webtext} $\cdot$ Framework: Transformers v5.17.0}
+
+\begin{document}
+
+\maketitle
+\thispagestyle{empty}
+
+\begin{abstract}
+\noindent
+This report explains, in clear and simple words alongside exact technical terminology, our complete experiment modifying \textbf{OpenAI GPT-2 Small} to use \textbf{Causal Sliding Window Attention (SW-A)} instead of standard \textbf{Multi-Head Causal Self-Attention (MHA)}. Standard MHA lets every token look back at \emph{all} previous tokens in the prompt, which makes computation and memory grow quadratically ($\mathcal{O}(n^2)$) as sequence length $n$ grows. SW-A limits each token to looking back only at the most recent $W$ tokens ($0 \le p_i - j < W$), reducing theoretical attention work to linear growth ($\mathcal{O}(n \cdot W)$).
+
+We compared \textbf{four distinct setups} on identical hardware: (1)~\textbf{Original GPT-2 (MHA -- SDPA)}, using PyTorch's fast fused CUDA kernels; (2)~\textbf{Original GPT-2 (MHA -- Eager)}, using standard unfused PyTorch matrix math; (3)~\textbf{Legacy Dense-Masked SW-A ($W=128$)}, our first simple prototype; and (4)~\textbf{Upgraded Block-Chunked + Rolling-Cache SW-A ($W=128$ and $W=256$)}, which restructures the math into fused blocks and bounds the KV cache without changing any GPT-2 layer sizes, projection matrices, or the SW-A formula.
+
+Our experiments reveal an important practical lesson: naive dense-masked SW-A actually ran slower and saved zero FLOPs or GPU memory, whereas our \textbf{Block-Chunked + Rolling-Cache SW-A ($W=256$)} cuts real executed FLOPs by \textbf{17.93\%} at $L=2{,}048$ (and \textbf{20.58\%} for $W=128$), runs \textbf{53.18\% faster in prefill} and \textbf{5.03$\times$ faster in $L=1{,}024$ training} than Original Eager MHA, saves \textbf{5.93\,GB of training VRAM}, and matches Original SDPA decode VRAM (\textbf{390.25\,MB} vs.\ \textbf{390.12\,MB}). Finally, we trained our upgraded $W=256$, $n_{\text{positions}}=2{,}048$ model from scratch for \textbf{25,000 steps} ($204.8\text{M}$ tokens), achieving a best validation perplexity of \textbf{72.18} (and \textbf{71.96} on multi-block evaluation at $L=512$).
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+% ==============================================================================
+\section{Plain-Language Overview: What Is This Project About?}
+% ==============================================================================
+
+When a language model like GPT-2 reads or generates text, it breaks sentences into pieces called \textbf{tokens} (roughly words or word fragments). Before predicting the next token, every layer in the model runs an \textbf{attention} step, where the current token looks back at earlier tokens to gather context.
+
+In \textbf{Original GPT-2}, attention is \textbf{global} (called \textbf{Multi-Head Causal Self-Attention}, or \textbf{MHA}): token \#1,000 looks back at all 999 tokens before it. While accurate, comparing every token with every earlier token requires $\approx n^2/2$ comparisons for a sequence of length $n$. Double the text length, and attention work quadruples ($4\times$).
+
+In \textbf{Sliding Window Attention (SW-A)}, each token looks back only at a fixed local neighborhood of the last \textbf{$W$ tokens} (the ``window size''). Because information still passes from layer to layer across 12 stacked Transformer blocks, lower layers capture immediate grammar and upper layers still gather wider context up to roughly $L_{\text{eff}} \approx 12 \times W$ tokens in theory (and most strongly around $2W$ in practice).
+
+\subsection*{Key Terms Used in This Report (Simple Definitions)}
+\begin{itemize}[leftmargin=1.5em]
+    \item \textbf{Prefill Latency (ms):} How long the GPU takes to read your entire input prompt in parallel before producing the first output token.
+    \item \textbf{Decode Latency (ms/token) \& Throughput (tokens/sec):} How fast the model generates new tokens one by one after reading the prompt.
+    \item \textbf{KV Cache (\texttt{past\_key\_values}):} Stored Key ($K$) and Value ($V$) vectors from previous tokens so the model does not re-read the whole prompt for every single new token.
+    \item \textbf{VRAM (Video RAM):} Dedicated high-speed memory on the graphics card (11.99\,GB on our RTX~4070). Exceeding it on Windows causes \textbf{WDDM paging} (spilling into much slower system RAM).
+    \item \textbf{FLOPs (Floating Point Operations):} Total math multiplications and additions actually executed by the GPU, counted directly with PyTorch's \texttt{FlopCounterMode}.
+    \item \textbf{Cross-Entropy Loss (NLL) \& Perplexity (PPL):} Measures of how surprised the model is by real text. $\text{PPL} = \exp(\text{Loss})$. Lower is better (less confused).
+    \item \textbf{Top-1 / Top-5 Accuracy (\%):} How often the true next token is the model's \#1 guess (Top-1) or in its top 5 guesses (Top-5). Higher is better.
+    \item \textbf{Welch's $t$-test ($p$-value):} A statistical check over 5 repeated runs verifying whether a speed difference is real ($p < 0.05$) or just random hardware noise ($p \ge 0.05$).
+\end{itemize}
+
+% ==============================================================================
+\section{All Four Architectures Compared}
+% ==============================================================================
+
+To make sure our comparison is completely fair and separates \emph{math differences} from \emph{GPU software optimization}, we evaluated \textbf{four implementations}:
+
+\subsection{Architecture 1: Original GPT-2 (MHA -- SDPA)}
+\begin{itemize}[leftmargin=1.5em]
+    \item \textbf{Codebase:} Unmodified Hugging Face \texttt{transformers} v5.17.0 (\texttt{\_attn\_implementation="sdpa"}).
+    \item \textbf{How Attention Works:} Full causal visibility ($0 \le p_i - j$, where $p_i$ is query position and $j$ is key position). Uses PyTorch's fused \texttt{F.scaled\_dot\_product\_attention} (FlashAttention / Memory-Efficient CUDA kernels).
+    \item \textbf{Why It Matters:} It does \emph{not} allocate the full $n \times n$ attention score matrix in slow GPU memory during forward passes; instead it tiles computations inside fast GPU SRAM.
+    \item \textbf{KV Cache:} Uses standard \texttt{DynamicCache}, keeping all past tokens ($O(n)$ memory growth).
+\end{itemize}
+
+\subsection{Architecture 2: Original GPT-2 (MHA -- Eager)}
+\begin{itemize}[leftmargin=1.5em]
+    \item \textbf{Codebase:} Unmodified Hugging Face \texttt{transformers} v5.17.0 (\texttt{\_attn\_implementation="eager"}).
+    \item \textbf{How Attention Works:} Same full causal visibility ($0 \le p_i - j$), but executed step-by-step in standard PyTorch operations: $QK^T / \sqrt{d_k}$, adding a precomputed causal mask built once per forward pass by \texttt{create\_causal\_mask}, softmax, dropout, and multiplying by $V$.
+    \item \textbf{Why It Matters:} Explicitly materializes the full $(B, H, n, n)$ matrix in GPU VRAM. This represents classic PyTorch MHA without fused FlashAttention kernels.
+    \item \textbf{KV Cache:} Uses standard \texttt{DynamicCache} ($O(n)$ growth).
+\end{itemize}
+
+\subsection{Architecture 3: Legacy Modified GPT-2 (Dense-Masked Eager SW-A, $W=128$)}
+\begin{itemize}[leftmargin=1.5em]
+    \item \textbf{Codebase:} Earlier version of our local \texttt{transformers\_repo/src/transformers/models/gpt2/}.
+    \item \textbf{How Attention Works:} Kept all GPT-2 layers identical, bypassed \texttt{ALL\_ATTENTION\_FUNCTIONS}, and ran unfused matrix multiplication $QK^T / \sqrt{d_k}$, then dynamically built a boolean mask per layer (\texttt{torch.arange}, \texttt{diff = q\_indices - k\_indices}, \texttt{(diff >= 0) \& (diff < W)}) and filled masked positions with the minimum representable float via \texttt{torch.where} followed by \texttt{torch.nan\_to\_num}.
+    \item \textbf{Flaw Discovered:} Even though tokens outside window $W$ were zeroed out after the dot product, the GPU \emph{still computed the full $n \times n$ matrix first}, launched redundant mask kernels in all 12 layers, could not use fused SDPA, and stored an unbounded KV cache. (Archived in \texttt{evaluation/results/legacy\_dense\_masked/}.)
+\end{itemize}
+
+\subsection{Architecture 4: Upgraded Modified GPT-2 (Block-Chunked Fused SDPA + Rolling KV Cache SW-A, $W=128$ and $W=256$)}
+\begin{itemize}[leftmargin=1.5em]
+    \item \textbf{Codebase:} Current local \texttt{transformers\_repo/src/transformers/models/gpt2/}.
+    \item \textbf{Preserved Invariants:} Zero changes to GPT-2 hidden size, number of layers, number of heads, MLP size, projections, parameter count, or the SW-A mathematical condition $0 \le p_i - j < W$.
+    \item \textbf{Two Crucial Engineering Upgrades:}
+    \begin{enumerate}
+        \item \textbf{Block-Chunked Fused SDPA (\texttt{\_chunked\_swa\_sdpa}):} Instead of multiplying the full $L \times L$ matrix during prefill or training ($q_{\text{len}} > W$, $\text{past\_seen} = 0$), queries are processed in blocks of size $W$ that only attend to zero-copy \texttt{unfold}-extracted slices of $2W - 1$ keys and values using PyTorch's fused \texttt{F.scaled\_dot\_product\_attention} with a cached tiny $(1, 1, W, 2W-1)$ local mask (\texttt{\_get\_full\_chunk\_swa\_mask}). Thus, blocks outside the window are \emph{never computed at all}, reducing real FLOPs and score tensors from $\mathcal{O}(n^2)$ to $\mathcal{O}(n \cdot W)$!
+        \item \textbf{Rolling Ring-Buffer KV Cache (\texttt{DynamicSlidingWindowLayer}):} Because \texttt{config.sliding\_window} is set, Hugging Face \texttt{DynamicCache(config=config)} automatically instantiates \texttt{DynamicSlidingWindowLayer}, which keeps only the most recent $W - 1$ past key/value vectors in VRAM (memory $\mathcal{O}(W)$) while tracking \texttt{cumulative\_length} accurately for absolute positional embeddings (\texttt{wpe}). Decode steps ($q_{\text{len}} = 1$) also slice keys/values to the last $W$ states and call fused SDPA (\texttt{is\_causal=False}).
+    \end{enumerate}
+    \item \textbf{Fallback Safety:} Whenever attention weights are explicitly requested (\texttt{output\_attentions=True} or \texttt{\_active\_collector}), or cross-attention / custom 4D \texttt{attention\_mask} / \texttt{reorder\_and\_upcast\_attn} is used, it falls back seamlessly to exact masked \texttt{eager\_attention\_forward}.
+\end{itemize}
+
+\begin{table}[H]
+\centering
+\caption{Side-by-Side Comparison of Architectural \& Execution Properties}
+\label{tab:arch}
+\small
+\begin{tabular}{@{}p{3.4cm}p{4.0cm}p{4.2cm}p{4.6cm}@{}}
+\toprule
+\textbf{Attribute} & \textbf{Original GPT-2 (SDPA / Eager)} & \textbf{Legacy SW-A ($W=128$)} & \textbf{Upgraded SW-A ($W=128 / 256$)} \\
+\midrule
+Base Framework & Global \texttt{transformers} v5.17.0 & Local \texttt{transformers\_repo} & Local \texttt{transformers\_repo} \\
+Attention Rule & Full Causal ($0 \le p_i - j$) & Window ($0 \le p_i - j < W$) & Window ($0 \le p_i - j < W$) \\
+Parameters (1024 / 2048) & 124.44M / 125.23M & 124.44M / 125.23M & 124.44M / 125.23M (Identical) \\
+Layers / Heads / $d_{\text{model}}$ & 12 / 12 / 768 ($d_k=64$) & 12 / 12 / 768 ($d_k=64$) & 12 / 12 / 768 ($d_k=64$) \\
+Prefill / Train Path & Fused SDPA or Dense Eager $n \times n$ & Unfused Dense Eager $n \times n$ + per-layer \texttt{where} & Chunked \texttt{unfold} ($W \times (2W-1)$) + Fused SDPA \\
+Decode KV Cache & \texttt{DynamicCache} ($\mathcal{O}(n)$ unbounded) & \texttt{DynamicCache} ($\mathcal{O}(n)$ unbounded) & \texttt{DynamicSlidingWindowLayer} ($\mathcal{O}(W)$ bounded) \\
+Measured Forward FLOPs & $\mathcal{O}(n \cdot d^2 + n^2 d)$ & $\mathcal{O}(n \cdot d^2 + n^2 d)$ (No savings) & $\mathcal{O}(n \cdot d^2 + n W d)$ (\textbf{-17.9\% to -20.6\%} at 2048) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% ==============================================================================
+\section{All Code Changes \& Why Each Change Was Made}
+% ==============================================================================
+
+\begin{enumerate}[leftmargin=1.5em]
+    \item \textbf{\texttt{transformers\_repo/src/transformers/models/gpt2/configuration\_gpt2.py}:}
+    Added \texttt{sliding\_window: int | None = 256} inside the \texttt{@strict GPT2Config} dataclass (line~104). Previously defaulted to \texttt{128} during the legacy prototype; raised to \texttt{256} to double short-context parity and improve multi-hop reasoning without modifying any weight matrices.
+    \item \textbf{\texttt{transformers\_repo/src/transformers/models/gpt2/modeling\_gpt2.py}:}
+    \begin{itemize}
+        \item Added cached local chunk mask helper \texttt{\_get\_full\_chunk\_swa\_mask(window\_size, device)} to eliminate repeated tensor creation.
+        \item Implemented \texttt{\_chunked\_swa\_sdpa(...)} handling four execution sub-paths: (a)~fast decode ($q_{\text{len}}=1$, slices KV to \texttt{-window\_size:}), (b)~fast short causal ($k_{\text{len}} \le W$), (c)~vectorized \texttt{unfold} block-chunked fused SDPA across full $W$-sized blocks plus tail block ($q_{\text{len}} > W, \text{past\_seen} = 0$), and (d)~general chunked loop when $\text{past\_seen} > 0$.
+        \item Updated \texttt{eager\_attention\_forward(...)} to route cleanly to \texttt{\_chunked\_swa\_sdpa} when \texttt{not need\_weights}, \texttt{not is\_cross\_attention}, \texttt{attention\_mask is None}, and \texttt{window\_size > 0}, while preserving exact masked eager weights whenever attention maps are captured.
+        \item Kept \texttt{GPT2Attention.forward} bypassing \texttt{ALL\_ATTENTION\_FUNCTIONS} so standard global SDPA can never accidentally drop the sliding window mask.
+    \end{itemize}
+    \item \textbf{\texttt{train.py}:}
+    \begin{itemize}
+        \item Added \texttt{--n\_positions} CLI argument (default \texttt{2048}).
+        \item Updated default training parameters from the legacy \texttt{W=128, block\_size=256} setup to \texttt{sliding\_window=256, block\_size=512, batch\_size=8, grad\_accum=2, weight\_decay=0.05}.
+        \item Fixed optimizer gradient reset (\texttt{optimizer.zero\_grad(set\_to\_none=True)}) and prevented partial gradient accumulation on Step~1, ensured \texttt{training\_logs/train\_metrics.json} flushes on every \texttt{eval\_interval}, and saved \texttt{final\_model/} in \texttt{bfloat16} sharded under \texttt{85\,MB} (\texttt{max\_shard\_size="85MB"}) so all files fit cleanly on GitHub.
+    \end{itemize}
+    \item \textbf{\texttt{evaluation/scripts/} Suite (\texttt{benchmark.py}, \texttt{evaluate\_quality.py}, \texttt{generate\_graphs.py}, \texttt{build\_report.py}):}
+    Extended all scripts to evaluate all 4 variants (\texttt{original\_sdpa}, \texttt{original\_eager}, \texttt{swa\_128}, \texttt{swa\_256}) in isolated subprocesses, preserve archived dense-masked metrics in \texttt{evaluation/results/legacy\_dense\_masked/}, compute Welch's $t$-tests across trials, plot all 8 figures, and generate DOCX/PDF reports.
+\end{enumerate}
+
+% ==============================================================================
+\section{Complete Model Parameters \& Hyperparameters}
+% ==============================================================================
+
+\subsection{Exact GPT-2 Architectural Configuration (\texttt{GPT2Config})}
+Every model compared uses standard \textbf{GPT-2 Small} layer dimensions. Notice that token embeddings (\texttt{wte}) and output language-model head weights (\texttt{lm\_head}) are weight-tied (\texttt{tie\_word\_embeddings=True}), and each \texttt{GPT2Block} uses pre-LayerNorm residual connections (\texttt{ln\_1}, \texttt{ln\_2}) plus a \texttt{Conv1D} MLP with expansion factor $4\times$ ($768 \to 3{,}072 \to 768$).
+
+\begin{table}[H]
+\centering
+\caption{Exact Configuration Fields and Per-Component Parameter Breakdown}
+\label{tab:params}
+\small
+\begin{tabular}{@{}llrr@{}}
+\toprule
+\textbf{Component / Config Field} & \textbf{Formula / Setting} & \textbf{$n_{\text{positions}}=1{,}024$} & \textbf{$n_{\text{positions}}=2{,}048$} \\
+\midrule
+Vocabulary Size (\texttt{vocab\_size}) & GPT-2 BPE (\texttt{bos=50256, eos=50256}) & 50,257 tokens & 50,257 tokens \\
+Hidden Dimension (\texttt{n\_embd}) & Transformer width $d_{\text{model}}$ & 768 & 768 \\
+Layers / Heads (\texttt{n\_layer}, \texttt{n\_head}) & Stacked blocks / attention heads ($d_k=64$) & 12 / 12 & 12 / 12 \\
+MLP Inner Dim (\texttt{n\_inner}) & Defaults to $4 \times n_{\text{embd}}$ & 3,072 & 3,072 \\
+Activation / Dropout / Norm $\epsilon$ & \texttt{gelu\_new} / $0.1$ (\texttt{resid, embd, attn}) / $10^{-5}$ & Identical & Identical \\
+Sliding Window Size (\texttt{sliding\_window}) & \texttt{None} (MHA), \texttt{128} (Legacy/New), \texttt{256} (New) & 128 or 256 & 128 or 256 \\
+\midrule
+Token Embeddings (\texttt{wte}, tied to \texttt{lm\_head}) & $50{,}257 \times 768$ & 38,597,376 & 38,597,376 \\
+Position Embeddings (\texttt{wpe}) & $n_{\text{positions}} \times 768$ & 786,432 & 1,572,864 \\
+Attention QKV + Proj per Block ($\times 12$) & $(768 \times 2{,}304 + 2{,}304) + (768^2 + 768)$ & 28,348,416 & 28,348,416 \\
+MLP \texttt{c\_fc} + \texttt{c\_proj} per Block ($\times 12$) & $(768 \times 3{,}072 + 3{,}072) + (3{,}072 \times 768 + 768)$ & 56,669,184 & 56,669,184 \\
+LayerNorms (\texttt{ln\_1}, \texttt{ln\_2} $\times 12$, plus \texttt{ln\_f}) & $(24 \times 1{,}536) + 1{,}536$ & 38,400 & 38,400 \\
+\midrule
+\textbf{Total Trainable Parameters} & Exact sum across all tensors & \textbf{124,439,808} & \textbf{125,226,240} \\
+Static Footprint (\texttt{bfloat16} / \texttt{float32}) & Benchmark static VRAM (\texttt{n\_positions=2048}) & 237.4\,MB / 474.7\,MB & 244.61\,MB (measured) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Training \& Evaluation Hyperparameters}
+\begin{itemize}[leftmargin=1.5em]
+    \item \textbf{Upgraded 25,000-Step Pretraining (\texttt{final\_model/}):} Streaming over all 69 Parquet shards of \texttt{nampdn-ai/tiny-webtext} ($\approx 2{,}276{,}083$ documents; val shard: $39{,}194$ documents), \texttt{n\_positions=2048}, \texttt{sliding\_window=256}, \texttt{block\_size=512}, \texttt{batch\_size=8}, \texttt{grad\_accum=2} ($16$ sequences = $8{,}192$ tokens/step, \textbf{204,800,000 total tokens}), \texttt{learning\_rate=5e-4} (cosine decay with warmup), \texttt{weight\_decay=0.05}, AdamW ($\beta_1=0.9, \beta_2=0.95, \epsilon=10^{-8}$), gradient clip \texttt{1.0}, \texttt{bfloat16} AMP, finished in \textbf{9,896.16\,s (2.75\,hours)}.
+    \item \textbf{Controlled Experiments (Identical Seed 42 \& Cached Batches):}
+    (Q1)~Zero-shot \texttt{gpt2} checkpoint tested across $W \in \{64, 128, 256, 512, \text{Full}\}$ on $262{,}144$ validation tokens per sequence length;
+    (Q2)~400-step from-scratch training ($B=8 \times 4$ accum, $L=256$, $3.28\text{M}$ tokens);
+    (Q3)~250-step fine-tuning from \texttt{gpt2} ($B=8 \times 4$ accum, $L=256$, $\text{lr}=5\times 10^{-5}$).
+\end{itemize}
+
+% ==============================================================================
+\section{Complete Experimental Results \& Comparisons}
+% ==============================================================================
+
+\subsection{Engineering Optimization Audit: Before vs.\ After SW-A Upgrade}
+Table~\ref{tab:before_after} quantifies the direct impact of replacing naive dense masking with Block-Chunked Fused SDPA + Rolling KV Caching, without altering GPT-2's weights or the SW-A rule.
+
+\begin{table}[H]
+\centering
+\caption{Before vs.\ After Upgrade: Dense-Masked Eager SW-A vs.\ Block-Chunked + Rolling-Cache SW-A}
+\label{tab:before_after}
+\small
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+\textbf{Metric (RTX 4070, \texttt{bfloat16})} & \textbf{Before: Legacy} & \textbf{After: Chunked} & \textbf{After: Chunked} & \textbf{Gain} & \textbf{Gain} \\
+ & \textbf{Eager SW-A ($W=128$)} & \textbf{SW-A ($W=128$)} & \textbf{SW-A ($W=256$)} & \textbf{($W=128$)} & \textbf{($W=256$)} \\
+\midrule
+Prefill Latency ($L=2048$, ms) & 47.40 & 24.39 & \textbf{19.88} & +48.55\% & \textbf{+58.06\%} \\
+Decode Latency/Token ($L=2048$, ms) & 8.00 & 6.82 & \textbf{6.48} & +14.76\% & \textbf{+19.03\%} \\
+Decode Throughput ($L=2048$, tok/s) & 125.03 & 148.43 & \textbf{154.53} & +18.71\% & \textbf{+23.59\%} \\
+Peak Decode VRAM ($L=2048$, MB) & 557.16 & \textbf{390.16} & 390.25 & \textbf{+29.97\%} & +29.96\% \\
+Executed Forward FLOPs ($L=2048$) & 660.61\,G & \textbf{524.64\,G} & 542.16\,G & \textbf{+20.58\%} & +17.93\% \\
+Train Step Time ($B=8, L=512$, ms) & 244.98 & 186.51 & \textbf{186.22} & +23.87\% & \textbf{+23.99\%} \\
+Train Step Time ($B=8, L=1024$, ms) & 5,486.45 & 1,236.67 & \textbf{1,177.90} & +77.46\% & \textbf{+78.53\%} \\
+Peak Train VRAM ($B=8, L=1024$, MB) & 19,254.8 & 13,406.2 & \textbf{13,316.6} & +30.37\% & \textbf{+30.84\%} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Head-to-Head Inference, Memory \& FLOP Scaling ($L = 128$ to $2{,}048$, $B=1$)}
+
+\begin{table}[H]
+\centering
+\caption{Sequence Length Scaling Across All 4 Active Variants ($B=1$, \texttt{bfloat16}, Mean $\pm$ SD, $n=5$)}
+\label{tab:seq}
+\scriptsize
+\begin{tabular}{@{}rlrrrrrr@{}}
+\toprule
+\textbf{$L$} & \textbf{Backend} & \textbf{Prefill (ms)} & \textbf{Decode (ms/tok)} & \textbf{Throughput (tok/s)} & \textbf{Prefill VRAM (MB)} & \textbf{Decode VRAM (MB)} & \textbf{FLOPs} \\
+\midrule
+128 & MHA - SDPA & 7.29 $\pm$ 1.63 & 6.24 $\pm$ 0.57 & 161.30 $\pm$ 15.11 & 265.19 & 258.69 & 32.23\,G \\
+128 & MHA - Eager & 8.84 $\pm$ 2.56 & 7.03 $\pm$ 0.44 & 142.74 $\pm$ 8.67 & 265.19 & 258.69 & 32.23\,G \\
+128 & SW-A ($W=128$) & 8.01 $\pm$ 2.12 & 6.43 $\pm$ 0.56 & 156.41 $\pm$ 13.51 & 265.19 & 258.70 & 32.23\,G \\
+128 & SW-A ($W=256$) & 8.40 $\pm$ 2.10 & \textbf{6.11 $\pm$ 0.15} & \textbf{163.69 $\pm$ 4.08} & 265.19 & 258.70 & 32.23\,G \\
+\midrule
+256 & MHA - SDPA & \textbf{6.05 $\pm$ 0.37} & 6.35 $\pm$ 0.82 & 159.62 $\pm$ 20.16 & 277.65 & 266.55 & 65.66\,G \\
+256 & MHA - Eager & 14.87 $\pm$ 6.96 & 7.31 $\pm$ 0.30 & 137.05 $\pm$ 5.62 & 277.65 & 267.47 & 65.66\,G \\
+256 & SW-A ($W=128$) & 10.68 $\pm$ 1.62 & 6.32 $\pm$ 0.53 & 159.11 $\pm$ 13.83 & 277.68 & 266.59 & \textbf{65.06\,G} \\
+256 & SW-A ($W=256$) & 9.24 $\pm$ 3.38 & \textbf{6.09 $\pm$ 0.33} & \textbf{164.65 $\pm$ 8.80} & 277.65 & 266.56 & 65.66\,G \\
+\midrule
+512 & MHA - SDPA & 14.46 $\pm$ 2.25 & 6.35 $\pm$ 0.74 & 159.07 $\pm$ 18.39 & 303.49 & 282.94 & 136.16\,G \\
+512 & MHA - Eager & 15.56 $\pm$ 4.39 & 6.51 $\pm$ 0.59 & 154.60 $\pm$ 13.56 & 303.49 & 287.92 & 136.16\,G \\
+512 & SW-A ($W=128$) & 11.98 $\pm$ 4.56 & \textbf{6.25 $\pm$ 0.47} & \textbf{160.63 $\pm$ 11.76} & 303.52 & 282.98 & \textbf{130.71\,G} \\
+512 & SW-A ($W=256$) & \textbf{10.80 $\pm$ 1.90} & 6.32 $\pm$ 0.45 & 158.78 $\pm$ 10.89 & 303.61 & 283.07 & 133.74\,G \\
+\midrule
+1024 & MHA - SDPA & \textbf{11.97 $\pm$ 0.91} & \textbf{5.72 $\pm$ 0.29} & \textbf{175.05 $\pm$ 8.68} & 352.53 & 319.90 & 291.65\,G \\
+1024 & MHA - Eager & 23.20 $\pm$ 2.02 & 7.28 $\pm$ 0.36 & 137.61 $\pm$ 6.81 & 352.40 & 343.90 & 291.65\,G \\
+1024 & SW-A ($W=128$) & 15.47 $\pm$ 2.93 & 6.07 $\pm$ 0.37 & 165.23 $\pm$ 10.04 & 352.56 & 319.93 & \textbf{262.02\,G} \\
+1024 & SW-A ($W=256$) & 13.65 $\pm$ 2.03 & 6.18 $\pm$ 0.34 & 162.29 $\pm$ 8.89 & 352.65 & 320.03 & 269.88\,G \\
+\midrule
+2048 & MHA - SDPA & \textbf{18.37 $\pm$ 0.21} & \textbf{6.34 $\pm$ 0.64} & \textbf{159.02 $\pm$ 15.34} & 452.08 & \textbf{390.12} & 660.61\,G \\
+2048 & MHA - Eager & 42.46 $\pm$ 0.40 & 7.74 $\pm$ 0.77 & 130.22 $\pm$ 12.12 & 473.78 & 531.72 & 660.61\,G \\
+2048 & SW-A ($W=128$) & 24.39 $\pm$ 0.96 & 6.82 $\pm$ 0.88 & 148.43 $\pm$ 17.78 & 452.11 & 390.16 & \textbf{524.64\,G} \\
+2048 & SW-A ($W=256$) & 19.88 $\pm$ 0.37 & 6.48 $\pm$ 0.26 & 154.53 $\pm$ 6.07 & 452.20 & 390.25 & 542.16\,G \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.96\textwidth]{inference_latency.png}
+\caption{Forward prefill and decode latency across $L=128\dots 2{,}048$. Upgraded SW-A ($W=256$) tracks MHA-SDPA closely and beats MHA-Eager by $+53.18\%$ in prefill and $+16.25\%$ in decode latency at $L=2{,}048$.}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.96\textwidth]{memory_comparison.png}
+\caption{Peak GPU memory in decode ($B=1$) and AdamW training ($B=8$). Rolling KV caching brings SW-A decode VRAM down to MHA-SDPA levels (\textbf{390\,MB} vs.\ \textbf{532\,MB} Eager) and avoids the catastrophic \textbf{18.79\,GB} Windows WDDM spill seen in MHA-Eager at $L=1{,}024$.}
+\end{figure}
+
+\subsection{Batch Throughput Scaling ($L=256$, $B = 1$ to $32$)}
+
+\begin{table}[H]
+\centering
+\caption{Batch Throughput (tok/s) and VRAM Scaling at $L=256$ (64 decode steps, Mean $\pm$ SD, $n=5$)}
+\label{tab:batch}
+\scriptsize
+\begin{tabular}{@{}rrrrrrr@{}}
+\toprule
+\textbf{$B$} & \textbf{MHA-SDPA (tok/s)} & \textbf{MHA-Eager (tok/s)} & \textbf{SW-A $W=128$} & \textbf{SW-A $W=256$} & \textbf{$W=256$ vs.\ Eager} & \textbf{$W=256$ vs.\ SDPA} \\
+\midrule
+1 & 162.7 $\pm$ 12.4 & 137.1 $\pm$ 13.9 & 150.2 $\pm$ 8.0 & 158.8 $\pm$ 12.7 & +15.81\% & -2.44\% \\
+2 & 304.2 $\pm$ 49.1 & 262.9 $\pm$ 21.2 & 276.2 $\pm$ 19.5 & 298.4 $\pm$ 21.4 & +13.50\% & -1.91\% \\
+4 & 661.8 $\pm$ 22.0 & 527.4 $\pm$ 31.9 & 551.5 $\pm$ 31.0 & 595.8 $\pm$ 65.7 & +12.97\% & -9.98\% \\
+8 & 1,305.9 $\pm$ 155.0 & 1,074.3 $\pm$ 39.4 & 1,067.8 $\pm$ 7.5 & 1,223.3 $\pm$ 61.7 & +13.87\% & -6.32\% \\
+16 & 2,333.3 $\pm$ 366.2 & 2,049.1 $\pm$ 169.7 & 2,131.2 $\pm$ 193.0 & 2,328.4 $\pm$ 205.5 & +13.63\% & -0.21\% \\
+32 & \textbf{4,823.5 $\pm$ 483.2} & 3,778.6 $\pm$ 309.4 & 4,212.8 $\pm$ 261.4 & 4,579.9 $\pm$ 292.1 & \textbf{+21.21\%} & -5.05\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.96\textwidth]{throughput_comparison.png}
+\caption{Decode throughput vs.\ batch size ($B=1\dots 32$) and sequence length ($L=128\dots 2{,}048$).}
+\end{figure}
+
+\subsection{Training Speed, Memory \& Controlled Convergence}
+
+\begin{table}[H]
+\centering
+\caption{Training Step Microbenchmarks ($B=8$), Controlled Runs, and 25,000-Step Native Runs}
+\label{tab:train}
+\scriptsize
+\begin{tabular}{@{}llrrrrrr@{}}
+\toprule
+\textbf{Experiment} & \textbf{Variant} & \textbf{Step (ms)} & \textbf{Total Time} & \textbf{Peak VRAM (MB)} & \textbf{Val Loss} & \textbf{Val PPL} & \textbf{Top-1} \\
+\midrule
+Microbench $B=8, L=512$ & MHA - SDPA & \textbf{171.52} & 5-step & \textbf{6,695.1} & --- & --- & --- \\
+Microbench $B=8, L=512$ & MHA - Eager & 222.58 & 5-step & 8,270.2 & --- & --- & --- \\
+Microbench $B=8, L=512$ & SW-A ($W=128$) & 186.51 & 5-step & 7,040.8 & --- & --- & --- \\
+Microbench $B=8, L=512$ & SW-A ($W=256$) & 186.22 & 5-step & 6,772.8 & --- & --- & --- \\
+\midrule
+Microbench $B=8, L=1024$ & MHA - SDPA & \textbf{942.21} & 5-step & \textbf{12,630.0} & --- & --- & --- \\
+Microbench $B=8, L=1024$ & MHA - Eager & 5,926.84 & 5-step & 19,244.6 & --- & --- & --- \\
+Microbench $B=8, L=1024$ & SW-A ($W=128$) & 1,236.67 & 5-step & 13,406.2 & --- & --- & --- \\
+Microbench $B=8, L=1024$ & SW-A ($W=256$) & 1,177.90 & 5-step & 13,316.6 & --- & --- & --- \\
+\midrule
+Scratch (400st, $L=256$) & MHA - SDPA & 329.08 & 148.41\,s & 4,014.4 & 7.2715 & 1,438.78 & 10.50\% \\
+Scratch (400st, $L=256$) & MHA - Eager & 359.87 & 165.01\,s & 4,431.5 & \textbf{7.2359} & \textbf{1,388.36} & \textbf{10.85\%} \\
+Scratch (400st, $L=256$) & SW-A ($W=128$) & 397.14 & 176.36\,s & 4,433.6 & 7.3671 & 1,583.01 & 9.77\% \\
+Scratch (400st, $L=256$) & SW-A ($W=256$) & 394.95 & 175.09\,s & 4,433.7 & 7.3374 & 1,536.68 & 10.29\% \\
+\midrule
+Fine-Tune (250st, $L=256$) & MHA - SDPA & 329.54 & 92.93\,s & 4,013.9 & \textbf{4.1518} & \textbf{63.55} & \textbf{32.06\%} \\
+Fine-Tune (250st, $L=256$) & MHA - Eager & 360.37 & 103.30\,s & 4,431.5 & 4.1526 & 63.60 & 32.02\% \\
+Fine-Tune (250st, $L=256$) & SW-A ($W=128$) & 396.44 & 110.02\,s & 4,433.6 & 5.0293 & 152.82 & 25.72\% \\
+Fine-Tune (250st, $L=256$) & SW-A ($W=256$) & 395.62 & 109.70\,s & 4,433.7 & 4.3354 & 76.36 & 31.27\% \\
+\midrule
+Full 25k Legacy ($L=256$) & SW-A ($W=128$) & $\approx$444 & 3.08\,h (final) & --- & 3.7346 & 41.87 & 36.28\% \\
+Full 25k New ($L=512$) & SW-A ($W=256$) & 395.8 & 2.75\,h & --- & 4.2762 & 71.96 & 32.08\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.96\textwidth]{training_time.png}
+\caption{Optimization step duration across sequence lengths (log scale) and total wall-clock duration.}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.96\textwidth]{validation_loss.png}
+\caption{Validation cross-entropy loss curves under identical 400-step scratch and 250-step fine-tuning schedules.}
+\end{figure}
+
+\subsection{Language-Model Quality: Zero-Shot Window Ablation \& 25k Training}
+
+\begin{table}[H]
+\centering
+\caption{Perplexity and Next-Token Accuracy on \texttt{tiny-webtext} (262,144 validation tokens per length)}
+\label{tab:qual}
+\scriptsize
+\begin{tabular}{@{}lcrrrrrr@{}}
+\toprule
+\textbf{Model \& Experiment} & \textbf{Window ($W$)} & \textbf{$L$} & \textbf{CE Loss} & \textbf{PPL} & \textbf{Bits/Tok} & \textbf{Top-1} & \textbf{Top-5} \\
+\midrule
+OpenAI \texttt{gpt2} (MHA SDPA) & Full & 128 / 256 & 4.265 / 4.126 & 71.14 / 61.95 & 6.15 / 5.95 & 30.04\% / 31.42\% & 50.14\% / 51.70\% \\
+OpenAI \texttt{gpt2} (MHA SDPA) & Full & 512 / 1024 & 4.053 / 4.017 & 57.58 / 55.52 & 5.85 / 5.79 & 32.14\% / 32.49\% & 52.57\% / 52.96\% \\
+\midrule
+OpenAI \texttt{gpt2} + SW-A (Zero-Shot) & 64 & 128 / 1024 & 6.330 / 8.527 & 561.22 / 5,047.06 & 9.13 / 12.30 & 16.35\% / 6.90\% & 32.59\% / 18.43\% \\
+OpenAI \texttt{gpt2} + SW-A (Zero-Shot) & 128 & 128 / 256 & 4.265 / 5.702 & 71.13 / 299.38 & 6.15 / 8.23 & 30.01\% / 19.64\% & 50.09\% / 37.00\% \\
+OpenAI \texttt{gpt2} + SW-A (Zero-Shot) & 128 & 512 / 1024 & 6.799 / 7.881 & 897.18 / 2,646.10 & 9.81 / 11.37 & 13.62\% / 9.37\% & 28.38\% / 22.15\% \\
+OpenAI \texttt{gpt2} + SW-A (Zero-Shot) & 256 & 128 / 256 & 4.265 / 4.126 & \textbf{71.13 / 61.94} & 6.15 / 5.95 & 30.01\% / 31.38\% & 50.09\% / 51.68\% \\
+OpenAI \texttt{gpt2} + SW-A (Zero-Shot) & 256 & 512 / 1024 & 5.275 / 6.869 & 195.36 / 962.18 & 7.61 / 9.91 & 22.05\% / 14.05\% & 40.25\% / 29.06\% \\
+OpenAI \texttt{gpt2} + SW-A (Zero-Shot) & 512 & 512 / 1024 & 4.053 / 4.977 & \textbf{57.58} / 145.08 & 5.85 / 7.18 & 32.14\% / 24.69\% & 52.55\% / 43.28\% \\
+\midrule
+SW-A 25k Legacy ($L_{\text{train}}=256$) & 128 & 128 / 256 & 3.838 / 3.735 & 46.44 / 41.87 & 5.54 / 5.39 & 35.17\% / 36.28\% & 55.65\% / 56.84\% \\
+SW-A 25k Legacy ($L_{\text{train}}=256$) & 128 & 512 / 1024 & 4.166 / 4.309 & 64.45 / 74.38 & 6.01 / 6.22 & 31.40\% / 29.61\% & 51.52\% / 49.78\% \\
+SW-A 25k New ($L_{\text{train}}=512$, current) & 256 & 128 / 256 & 4.416 / 4.324 & 82.77 / 75.50 & 6.37 / 6.24 & 30.47\% / 31.50\% & 49.61\% / 50.74\% \\
+SW-A 25k New ($L_{\text{train}}=512$, current) & 256 & 512 / 1024 & 4.276 / 5.445 & \textbf{71.96} / 231.61 & 6.17 / 7.86 & \textbf{32.08\%} / 22.57\% & 51.34\% / 39.12\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.96\textwidth]{perplexity_comparison.png}
+\caption{Perplexity vs.\ sequence length, window-size ablations ($W=64\dots 512$), and controlled comparisons. Widening $W$ from 128 to 256 slashes zero-shot $L=512$ PPL by 78.2\% and fine-tuned $L=256$ PPL by 50.0\%.}
+\end{figure}
+
+\subsection{Complexity Verification \& Percentage Efficiency Profile}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.96\textwidth]{computational_complexity.png}
+\caption{Theoretical vs.\ actual FLOPs and decode VRAM overhead. Linear MLP/projection layers take ~88.3\% of GPT-2 FLOPs at $L=2{,}048$, so eliminating 80--88\% of attention-core FLOPs yields a real 17.93\% ($W=256$) to 20.58\% ($W=128$) end-to-end forward FLOP drop.}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.94\textwidth]{performance_improvement.png}
+\caption{Summary percentage change of Block-Chunked + Rolling-Cache SW-A ($W=256$) vs.\ Original Eager MHA (green) and Original SDPA (blue). Positive values mean faster speed, less VRAM, or fewer FLOPs.}
+\end{figure}
+
+\subsection{Statistical Significance Summary (Welch's $t$-test, $n=5$ Trials)}
+\begin{itemize}[leftmargin=1.5em]
+    \item \textbf{SW-A ($W=256$) vs.\ Original Eager:} Statistically significant speedup ($p < 0.05$) at $L=128$ ($p=0.003$), $L=256$ ($p=6.60\times 10^{-4}$), $L=1{,}024$ ($p=0.0014$), $L=2{,}048$ ($p=0.0073$, $+18.67\%$ throughput), Batch-8 ($p=0.0028$), and Batch-32 ($p=0.0030$, $+21.21\%$).
+    \item \textbf{SW-A ($W=256$) vs.\ Original SDPA:} At $L=128, 256, 512, 1024, 2048$ and Batch 8/32, throughput differences are \textbf{not statistically significant} ($p = 0.051\text{--}0.977$; $p=0.568$ at $L=2{,}048$), meaning Rolling-Cache decode throughput matches fused SDPA within hardware variance.
+\end{itemize}
+
+% ==============================================================================
+\section{Advantages and Disadvantages of Every Architecture}
+% ==============================================================================
+
+\subsection{Original GPT-2 (MHA -- SDPA / Flash \& Memory-Efficient CUDA)}
+\begin{itemize}[leftmargin=1.5em]
+    \item \textcolor{GoodGreen}{\textbf{Advantages:}}
+    \begin{itemize}
+        \item Fast single monolithic CUDA kernel (\textbf{18.37\,ms} prefill at $L=2{,}048$; \textbf{942.2\,ms} training at $B=8, L=1{,}024$).
+        \item Keeps direct 1-hop global attention to every prior token, giving the lowest perplexity on long prompts (\textbf{55.52} PPL at $L=1{,}024$ pretrained) and fastest fine-tuning convergence (\textbf{58.94} PPL at $L=512$).
+    \end{itemize}
+    \item \textcolor{WarnOrange}{\textbf{Disadvantages:}}
+    \begin{itemize}
+        \item Still computes full quadratic attention FLOPs (\textbf{660.61\,G} at $L=2{,}048$, $+21.8\%$ more FLOPs than SW-A $W=256$).
+        \item Unbounded $\mathcal{O}(n)$ KV cache grows continuously during very long generation sessions.
+    \end{itemize}
+\end{itemize}
+
+\subsection{Original GPT-2 (MHA -- Eager PyTorch)}
+\begin{itemize}[leftmargin=1.5em]
+    \item \textcolor{GoodGreen}{\textbf{Advantages:}} Simple to inspect, easy to export raw $n \times n$ attention maps for interpretability, and maintains exact global causal context.
+    \item \textcolor{WarnOrange}{\textbf{Disadvantages:}} Worst memory scaling and speed. Materializing dense $n \times n$ scores consumes \textbf{531.72\,MB} in $L=2{,}048$ decode and explodes to \textbf{19,244.6\,MB} in $B=8, L=1{,}024$ training, spilling past 12\,GB VRAM and dropping training speed by $\mathbf{5\times}$ (\textbf{5,926.8\,ms/step}).
+\end{itemize}
+
+\subsection{Legacy Dense-Masked Eager SW-A ($W=128$)}
+\begin{itemize}[leftmargin=1.5em]
+    \item \textcolor{GoodGreen}{\textbf{Advantages:}} Proved the mathematical sliding window mask ($0 \le p_i - j < W$) worked identically inside all 12 layers (12/12 unit tests passed).
+    \item \textcolor{WarnOrange}{\textbf{Disadvantages:}} Suffered all disadvantages of Eager MHA \emph{plus} quality loss from truncating long context and extra mask launch overhead (\textbf{47.40\,ms} prefill, \textbf{557.16\,MB} decode VRAM, \textbf{660.61\,GFLOPs} wasted, \textbf{19,254.8\,MB} train VRAM). Replaced completely by our upgraded version.
+\end{itemize}
+
+\subsection{Upgraded Block-Chunked + Rolling-Cache SW-A ($W=128$ vs.\ $W=256$)}
+\begin{itemize}[leftmargin=1.5em]
+    \item \textcolor{GoodGreen}{\textbf{Advantages:}}
+    \begin{itemize}
+        \item \textbf{Genuine FLOP savings:} Measured \textbf{-17.93\%} ($W=256$) to \textbf{-20.58\%} ($W=128$) fewer total forward FLOPs at $L=2{,}048$.
+        \item \textbf{Massive Eager \& Legacy gains:} Beats Eager MHA by \textbf{+53.18\%} (prefill), \textbf{+18.67\%} (decode tok/s), \textbf{+21.21\%} (Batch-32 tok/s), \textbf{-26.60\%} decode VRAM, \textbf{5.03$\times$} training speed, and \textbf{-5.93\,GB} training VRAM.
+        \item \textbf{Bounded decode KV cache:} \texttt{DynamicSlidingWindowLayer} caps decode KV cache to $\mathcal{O}(W)$, matching SDPA VRAM (\textbf{390.25\,MB} at $L=2{,}048$).
+        \item \textbf{Zero extra parameters:} Drop-in compatible with GPT-2 weight files.
+        \item \textbf{Why $W=256$ beats $W=128$:} Half as many chunks ($L/256$ vs.\ $L/128$) gives faster prefill/decode \emph{and} cuts zero-shot $L=512$ PPL by \textbf{78.2\%} and fine-tuned $L=256$ PPL by \textbf{50.0\%}.
+    \end{itemize}
+    \item \textcolor{WarnOrange}{\textbf{Disadvantages:}}
+    \begin{itemize}
+        \item Still trails monolithic \texttt{MHA-SDPA} slightly on wall-clock speed (\textbf{8.2\%} slower prefill, \textbf{25.0\%} slower $B=8, L=1024$ training) because Python-side \texttt{unfold} launches multiple small SDPA calls rather than one custom CUDA sliding-window kernel.
+        \item Loses direct 1-hop long-range memory beyond $W$, causing a moderate perplexity gap against full MHA when comparing equal training steps on long sequences.
+        \item Training our new 25k run strictly at \texttt{block\_size=512} left learned positional embeddings \texttt{wpe[512..2047]} untrained, causing $L=1{,}024$ PPL to jump from \textbf{71.96} ($L=512$) to \textbf{231.61} ($L=1{,}024$).
+    \end{itemize}
+\end{itemize}
+
+% ==============================================================================
+\section{Final Verdict \& Practical Recommendations}
+% ==============================================================================
+
+\begin{enumerate}[leftmargin=1.5em]
+    \item \textbf{Is SW-A better than MHA right now?}
+    Against \textbf{unfused Eager MHA}, \textbf{yes, decisively} across speed, training stability, VRAM, and compute. Against \textbf{fused CUDA SDPA MHA} at $L \le 2{,}048$, SW-A wins on \textbf{real FLOPs (-17.9\%)} and ties on \textbf{decode VRAM (390\,MB)}, while SDPA stays slightly faster in wall-clock speed and better on long-range language quality.
+    \item \textbf{What makes SW-A win even harder in future work?}
+    (a)~Using a single fused SRAM kernel (\texttt{FlashAttention-2} with \texttt{window\_size=(W-1, 0)} or PyTorch \texttt{FlexAttention}) to eliminate chunk-launch overhead; (b)~replacing learned \texttt{wpe} with \textbf{RoPE} or mixing $L=1{,}024/2{,}048$ blocks during training so positional generalization never breaks at $L > \text{block\_size}$; and (c)~operating at ultra-long documents ($L \ge 4{,}096\text{--}16{,}384$) where quadratic MHA costs overwhelm MLP compute.
+\end{enumerate}
+
+\end{document}

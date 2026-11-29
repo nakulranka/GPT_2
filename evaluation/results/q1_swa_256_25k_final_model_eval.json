@@ -1,0 +1,50 @@
+[
+  {
+    "experiment": "final_model_25k_scratch",
+    "variant": "swa_256_25k_trained",
+    "window_size": 256,
+    "seq_len": 128,
+    "loss": 4.416079537136349,
+    "perplexity": 82.77114721993604,
+    "bits_per_token": 6.371056048397839,
+    "top1_acc_pct": 30.470287893700785,
+    "top5_acc_pct": 49.60822157972441,
+    "evaluated_tokens": 260096
+  },
+  {
+    "experiment": "final_model_25k_scratch",
+    "variant": "swa_256_25k_trained",
+    "window_size": 256,
+    "seq_len": 256,
+    "loss": 4.324108011582318,
+    "perplexity": 75.49813935014174,
+    "bits_per_token": 6.238369184578047,
+    "top1_acc_pct": 31.503140318627448,
+    "top5_acc_pct": 50.7437193627451,
+    "evaluated_tokens": 261120
+  },
+  {
+    "experiment": "final_model_25k_scratch",
+    "variant": "swa_256_25k_trained",
+    "window_size": 256,
+    "seq_len": 512,
+    "loss": 4.276176275339146,
+    "perplexity": 71.96473989193804,
+    "bits_per_token": 6.169218306398824,
+    "top1_acc_pct": 32.078262597847356,
+    "top5_acc_pct": 51.34387230919765,
+    "evaluated_tokens": 261632
+  },
+  {
+    "experiment": "final_model_25k_scratch",
+    "variant": "swa_256_25k_trained",
+    "window_size": 256,
+    "seq_len": 1024,
+    "loss": 5.445061009650356,
+    "perplexity": 231.611409812215,
+    "bits_per_token": 7.855562515960421,
+    "top1_acc_pct": 22.568044354838708,
+    "top5_acc_pct": 39.116339809384165,
+    "evaluated_tokens": 261888
+  }
+]

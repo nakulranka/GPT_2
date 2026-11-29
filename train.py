@@ -103,11 +103,12 @@ def train(
     n_layer=12,
     n_head=12,
     n_embd=768,
-    sliding_window=128,
-    block_size=256,
+    n_positions=2048,
+    sliding_window=256,
+    block_size=512,
     # Training hyperparameters
     batch_size=8,
-    gradient_accumulation_steps=4,
+    gradient_accumulation_steps=2,
     learning_rate=5e-4,
     weight_decay=0.01,
     max_steps=2000,
@@ -154,7 +155,7 @@ def train(
     # 2. Configure GPT-2 Small with SWA
     config = GPT2Config(
         vocab_size=tokenizer.vocab_size,
-        n_positions=1024,
+        n_positions=n_positions,
         n_embd=n_embd,
         n_layer=n_layer,
         n_head=n_head,
@@ -248,12 +249,12 @@ def train(
             loss.backward()
             accumulated_loss += loss.item() * gradient_accumulation_steps
 
-            if (batch_idx + 1) % gradient_accumulation_steps == 0 or (global_step == 0 and batch_idx == 0):
+            if (batch_idx + 1) % gradient_accumulation_steps == 0:
                 # Gradient clipping
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
                 optimizer.step()
                 scheduler.step()
-                optimizer.zero_grad()
+                optimizer.zero_grad(set_to_none=True)
                 global_step += 1
 
                 step_loss = accumulated_loss / gradient_accumulation_steps
@@ -283,6 +284,9 @@ def train(
                         "learning_rate": current_lr,
                         "elapsed_seconds": elapsed,
                     })
+                    os.makedirs("./training_logs", exist_ok=True)
+                    with open(metrics_log_path, "w", encoding="utf-8") as f:
+                        json.dump(metrics_log, f, indent=2)
 
                     # Save best checkpoint
                     if val_loss < best_val_loss:
@@ -290,7 +294,7 @@ def train(
                         best_ckpt_path = os.path.join(checkpoint_dir, "best_checkpoint.pt")
                         save_checkpoint(best_ckpt_path, model, optimizer, scheduler, global_step, epoch, best_val_loss, config)
 
-                elif global_step % 5 == 0:
+                elif global_step % 100 == 0:
                     print(f"Step {global_step:5d}/{max_steps} | Train Loss: {step_loss:.4f} | LR: {current_lr:.2e}")
                     sys.stdout.flush()
 
@@ -299,11 +303,11 @@ def train(
                     ckpt_path = os.path.join(checkpoint_dir, f"checkpoint_step_{global_step}.pt")
                     save_checkpoint(ckpt_path, model, optimizer, scheduler, global_step, epoch, best_val_loss, config)
 
-    # 6. Save final model and tokenizer
+    # 6. Save final model and tokenizer (bfloat16, sharded <85MB for GitHub compatibility)
     print("\n[Save] Saving final model, configuration, and tokenizer...")
     sys.stdout.flush()
     os.makedirs(final_model_dir, exist_ok=True)
-    model.save_pretrained(final_model_dir)
+    model.to(torch.bfloat16).save_pretrained(final_model_dir, safe_serialization=True, max_shard_size="85MB")
     tokenizer.save_pretrained(final_model_dir)
 
     # Save metrics log
@@ -328,10 +332,11 @@ if __name__ == "__main__":
     parser.add_argument("--n_layer", type=int, default=12, help="Number of transformer layers")
     parser.add_argument("--n_head", type=int, default=12, help="Number of attention heads")
     parser.add_argument("--n_embd", type=int, default=768, help="Embedding hidden dimension")
-    parser.add_argument("--sliding_window", type=int, default=128, help="Sliding window size W")
-    parser.add_argument("--block_size", type=int, default=256, help="Sequence block length")
+    parser.add_argument("--n_positions", type=int, default=2048, help="Maximum positional embedding context length")
+    parser.add_argument("--sliding_window", type=int, default=256, help="Sliding window size W")
+    parser.add_argument("--block_size", type=int, default=512, help="Sequence block length")
     parser.add_argument("--batch_size", type=int, default=8, help="Batch size per forward pass")
-    parser.add_argument("--grad_accum", type=int, default=4, help="Gradient accumulation steps")
+    parser.add_argument("--grad_accum", type=int, default=2, help="Gradient accumulation steps")
     parser.add_argument("--learning_rate", type=float, default=5e-4, help="Peak learning rate")
     parser.add_argument("--weight_decay", type=float, default=0.05, help="AdamW weight decay for regularization")
     parser.add_argument("--max_steps", type=int, default=2000, help="Maximum training steps")
@@ -348,6 +353,7 @@ if __name__ == "__main__":
         n_layer=args.n_layer,
         n_head=args.n_head,
         n_embd=args.n_embd,
+        n_positions=args.n_positions,
         sliding_window=args.sliding_window,
         block_size=args.block_size,
         batch_size=args.batch_size,

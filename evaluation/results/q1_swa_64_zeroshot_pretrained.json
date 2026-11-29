@@ -1,0 +1,50 @@
+[
+  {
+    "experiment": "zeroshot_pretrained_gpt2",
+    "variant": "swa_64",
+    "window_size": 64,
+    "seq_len": 128,
+    "loss": 6.330120396426343,
+    "perplexity": 561.2241591687392,
+    "bits_per_token": 9.132433304154365,
+    "top1_acc_pct": 16.350501353346456,
+    "top5_acc_pct": 32.587198572834644,
+    "evaluated_tokens": 260096
+  },
+  {
+    "experiment": "zeroshot_pretrained_gpt2",
+    "variant": "swa_64",
+    "window_size": 64,
+    "seq_len": 256,
+    "loss": 7.060376896577723,
+    "perplexity": 1164.8841238864397,
+    "bits_per_token": 10.18597073549969,
+    "top1_acc_pct": 12.181755514705882,
+    "top5_acc_pct": 26.933976715686274,
+    "evaluated_tokens": 261120
+  },
+  {
+    "experiment": "zeroshot_pretrained_gpt2",
+    "variant": "swa_64",
+    "window_size": 64,
+    "seq_len": 512,
+    "loss": 7.795466671251271,
+    "perplexity": 2429.5629671521774,
+    "bits_per_token": 11.246481108029403,
+    "top1_acc_pct": 9.112799657534246,
+    "top5_acc_pct": 21.996162548923678,
+    "evaluated_tokens": 261632
+  },
+  {
+    "experiment": "zeroshot_pretrained_gpt2",
+    "variant": "swa_64",
+    "window_size": 64,
+    "seq_len": 1024,
+    "loss": 8.526560797369726,
+    "perplexity": 5047.058096500076,
+    "bits_per_token": 12.30122697820355,
+    "top1_acc_pct": 6.903714565004887,
+    "top5_acc_pct": 18.43421615347019,
+    "evaluated_tokens": 261888
+  }
+]

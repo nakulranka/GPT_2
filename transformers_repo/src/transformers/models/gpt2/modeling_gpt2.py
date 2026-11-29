@@ -44,17 +44,174 @@ from ...utils import (
     logging,
 )
 from ...utils.generic import maybe_autocast, merge_with_config_defaults
-from ...utils.output_capturing import OutputRecorder, capture_outputs
+from ...utils.output_capturing import OutputRecorder, _active_collector, capture_outputs
 from .configuration_gpt2 import GPT2Config
-
 
 logger = logging.get_logger(__name__)
 
+# Cache small local boolean masks (window_size, device) -> (1, 1, W, 2W-1) to avoid per-step allocation
+_CHUNK_SWA_MASK_CACHE: dict[tuple[int, str, int | None], torch.Tensor] = {}
 
-def eager_attention_forward(module, query, key, value, attention_mask, scaling=None, dropout=0.0, **kwargs):
+
+def _get_full_chunk_swa_mask(window_size: int, device: torch.device) -> torch.Tensor:
+    key = (window_size, device.type, device.index)
+    mask = _CHUNK_SWA_MASK_CACHE.get(key)
+    if mask is None:
+        qi = torch.arange(window_size - 1, 2 * window_size - 1, device=device).unsqueeze(1)
+        ki = torch.arange(0, 2 * window_size - 1, device=device).unsqueeze(0)
+        diff = qi - ki
+        mask = ((diff >= 0) & (diff < window_size)).unsqueeze(0).unsqueeze(0)
+        _CHUNK_SWA_MASK_CACHE[key] = mask
+    return mask
+
+
+def _chunked_swa_sdpa(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    window_size: int,
+    dropout_p: float,
+    scaling: float,
+) -> torch.Tensor:
+    """
+    Exact Block-Chunked Causal Sliding Window Attention using fused PyTorch SDPA kernels.
+    Mathematically equivalent to dense masking (0 <= p_i - j < W) with O(n * w) attention compute.
+    """
+    bsz, num_heads, q_len, head_dim = query.shape
+    k_len = key.shape[-2]
+    past_seen = k_len - q_len
+
+    # Fast Decode Path (q_len == 1): Rolling cache holds <= W valid causal keys in window
+    if q_len == 1:
+        if k_len > window_size:
+            key = key[:, :, -window_size:, :]
+            value = value[:, :, -window_size:, :]
+        out = nn.functional.scaled_dot_product_attention(
+            query, key, value, is_causal=False, dropout_p=dropout_p, scale=scaling
+        )
+        return out.transpose(1, 2)
+
+    # Fast Short-Sequence Path (past_seen == 0 and k_len <= W): pure causal
+    if past_seen == 0 and k_len <= window_size:
+        out = nn.functional.scaled_dot_product_attention(
+            query, key, value, is_causal=True, dropout_p=dropout_p, scale=scaling
+        )
+        return out.transpose(1, 2)
+
+    # Vectorized Block-Chunked Path for prefill & training (past_seen == 0, q_len > W)
+    if past_seen == 0:
+        out = torch.empty_like(query)
+        # Chunk 0: tokens [0, W) are purely causal
+        out[:, :, :window_size, :] = nn.functional.scaled_dot_product_attention(
+            query[:, :, :window_size, :],
+            key[:, :, :window_size, :],
+            value[:, :, :window_size, :],
+            is_causal=True,
+            dropout_p=dropout_p,
+            scale=scaling,
+        )
+
+        rem = q_len - window_size
+        n_full = rem // window_size
+        if n_full > 0:
+            local_mask = _get_full_chunk_swa_mask(window_size, query.device)
+            q_end = window_size + n_full * window_size
+            q_rem = (
+                query[:, :, window_size:q_end, :]
+                .view(bsz, num_heads, n_full, window_size, head_dim)
+                .permute(0, 2, 1, 3, 4)
+                .reshape(bsz * n_full, num_heads, window_size, head_dim)
+            )
+            k_sub = key[:, :, 1:q_end, :].unfold(-2, 2 * window_size - 1, window_size)
+            v_sub = value[:, :, 1:q_end, :].unfold(-2, 2 * window_size - 1, window_size)
+            k_rem = k_sub.permute(0, 2, 1, 4, 3).reshape(bsz * n_full, num_heads, 2 * window_size - 1, head_dim)
+            v_rem = v_sub.permute(0, 2, 1, 4, 3).reshape(bsz * n_full, num_heads, 2 * window_size - 1, head_dim)
+            o_rem = nn.functional.scaled_dot_product_attention(
+                q_rem, k_rem, v_rem, attn_mask=local_mask, dropout_p=dropout_p, scale=scaling
+            )
+            out[:, :, window_size:q_end, :] = (
+                o_rem.view(bsz, n_full, num_heads, window_size, head_dim)
+                .permute(0, 2, 1, 3, 4)
+                .reshape(bsz, num_heads, n_full * window_size, head_dim)
+            )
+
+        tail_start = window_size + n_full * window_size
+        if tail_start < q_len:
+            k0 = tail_start - (window_size - 1)
+            qi = torch.arange(tail_start, q_len, device=query.device).unsqueeze(1)
+            ki = torch.arange(k0, q_len, device=query.device).unsqueeze(0)
+            d = qi - ki
+            tmask = ((d >= 0) & (d < window_size)).unsqueeze(0).unsqueeze(0)
+            out[:, :, tail_start:, :] = nn.functional.scaled_dot_product_attention(
+                query[:, :, tail_start:, :],
+                key[:, :, k0:q_len, :],
+                value[:, :, k0:q_len, :],
+                attn_mask=tmask,
+                dropout_p=dropout_p,
+                scale=scaling,
+            )
+        return out.transpose(1, 2)
+
+    # General Chunked Path (multi-token continuation with past_seen > 0)
+    out = torch.empty_like(query)
+    for q0 in range(0, q_len, window_size):
+        q1 = min(q0 + window_size, q_len)
+        p0 = past_seen + q0
+        p1 = past_seen + q1
+        k0 = max(0, p0 - (window_size - 1))
+        qi = torch.arange(p0, p1, device=query.device).unsqueeze(1)
+        ki = torch.arange(k0, p1, device=query.device).unsqueeze(0)
+        d = qi - ki
+        cmask = ((d >= 0) & (d < window_size)).unsqueeze(0).unsqueeze(0)
+        out[:, :, q0:q1, :] = nn.functional.scaled_dot_product_attention(
+            query[:, :, q0:q1, :],
+            key[:, :, k0:p1, :],
+            value[:, :, k0:p1, :],
+            attn_mask=cmask,
+            dropout_p=dropout_p,
+            scale=scaling,
+        )
+    return out.transpose(1, 2)
+
+
+def eager_attention_forward(
+    module,
+    query,
+    key,
+    value,
+    attention_mask,
+    scaling=None,
+    dropout=0.0,
+    output_attentions=False,
+    **kwargs,
+):
     if scaling is None:
         scaling = query.size(-1) ** -0.5
 
+    is_cross_attention = getattr(module, "is_cross_attention", False)
+    window_size = getattr(module.config, "sliding_window", None)
+    collector = _active_collector.get()
+    need_weights = bool(output_attentions or (collector is not None and "attentions" in collector))
+
+    # Fast Block-Chunked Fused SDPA + Rolling-Cache path when attention weights aren't requested
+    if (
+        not need_weights
+        and not is_cross_attention
+        and attention_mask is None
+        and window_size is not None
+        and window_size > 0
+    ):
+        attn_output = _chunked_swa_sdpa(
+            query=query,
+            key=key,
+            value=value,
+            window_size=window_size,
+            dropout_p=dropout,
+            scaling=scaling,
+        )
+        return attn_output, None
+
+    # Explicit masked eager path (supports output_attentions=True, custom 4D attention_mask, cross-attn, or W=None)
     # 1. Scaled dot-product attention scores
     attn_weights = torch.matmul(query, key.transpose(-1, -2)) * scaling
 
@@ -63,7 +220,6 @@ def eager_attention_forward(module, query, key, value, attention_mask, scaling=N
         attn_weights = attn_weights + attention_mask
 
     # 3. Apply Causal Sliding Window Attention mask
-    is_cross_attention = getattr(module, "is_cross_attention", False)
     if not is_cross_attention:
         q_seq_len = query.shape[-2]
         k_seq_len = key.shape[-2]
@@ -74,7 +230,6 @@ def eager_attention_forward(module, query, key, value, attention_mask, scaling=N
         k_indices = torch.arange(k_seq_len, device=device).unsqueeze(0)
         diff = q_indices - k_indices  # diff[i, j] = p_i - j
 
-        window_size = getattr(module.config, "sliding_window", None)
         if window_size is not None and window_size > 0:
             # Attend to token j iff: 0 <= p_i - j < window_size
             swa_mask = (diff >= 0) & (diff < window_size)
@@ -256,6 +411,7 @@ class GPT2Attention(nn.Module):
                 attention_mask,
                 dropout=self.attn_dropout.p if self.training else 0.0,
                 scaling=self.scaling,
+                output_attentions=output_attentions,
                 **kwargs,
             )
 
